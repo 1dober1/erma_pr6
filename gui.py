@@ -4,6 +4,7 @@ import copy
 import queue
 import threading
 import tkinter as tk
+from datetime import datetime
 from tkinter import filedialog, messagebox, simpledialog
 from tkinter.scrolledtext import ScrolledText
 from tkinter import ttk
@@ -85,11 +86,15 @@ class Application:
                     category = "Атаки" if owner == self.mediator else "Сообщения"
                     if revision is not None and revision != owner.message_revision:
                         owner.log(category, "Данные изменились. Результат фоновой операции не применён")
+                        if owner is not self.mediator:
+                            owner.record_event("Данные изменились. Результат вычисления отброшен")
                         continue
                     if error is None:
                         callback(result)
                     else:
                         owner.log(category, f"ОШИБКА: {error}")
+                        if owner is not self.mediator:
+                            owner.record_event("Ошибка вычисления")
                         messagebox.showerror("Ошибка", str(error), parent=owner.window)
         except queue.Empty:
             pass
@@ -126,6 +131,8 @@ class Application:
             self.mediator.log("Атаки", f"Открытые ключи {source.role} заменены ключами посредника")
             source.log("Атаки", "Передача перехвачена посредником: получателю отправлены подменённые открытые ключи")
         source.peer.receive_public_keys(delivered)
+        source.record_event("Открытые ключи переданы")
+        source.peer.record_event("Открытые ключи получены")
         source.log("Ключи", f"Открытые ключи переданы участнику «{source.peer.role}»; закрытые ключи не передавались")
         source.peer.log("Ключи", f"Получены открытые ключи участника «{source.role}»")
 
@@ -186,7 +193,12 @@ class ParticipantWindow:
         self.build_carmichael_tab()
         self.build_attacks_tab()
         self.build_log_tab()
-        ttk.Label(window, textvariable=self.status, relief="sunken", anchor="w").pack(fill="x", padx=6, pady=(0, 6))
+        ttk.Label(window, textvariable=self.status, relief="sunken", anchor="w").pack(
+            side="bottom", fill="x", padx=6, pady=(0, 6), before=self.notebook)
+        events = ttk.Labelframe(window, text="События")
+        events.pack(side="bottom", fill="x", padx=6, pady=(0, 6), before=self.notebook)
+        self.event_log = ScrolledText(events, height=3, wrap="word", state="disabled")
+        self.event_log.pack(fill="x")
         window.bind("<Motion>", self.mouse_moved, add="+")
 
     def public_keys(self):
@@ -194,6 +206,10 @@ class ParticipantWindow:
 
     def log(self, category, message):
         self.app.log(self, category, message)
+
+    def record_event(self, message):
+        now = datetime.now()
+        append_log_line(self.event_log, f"{now.hour}:{now.minute:02d} - {message}")
 
     def append_log(self, category, message):
         for target in (category, "Все операции"):
@@ -485,6 +501,7 @@ class ParticipantWindow:
             set_text(self.own_keys_text, text)
             set_text(self.peer_keys_text, "Открытые ключи не получены")
             self.log("Ключи", "Генерация четырёх независимых простых чисел и двух пар ключей завершена")
+            self.record_event("Сгенерированы ключи GM и GQ")
         self.app.run_task(self, operation, completed)
 
     def receive_public_keys(self, keys):
@@ -503,6 +520,7 @@ class ParticipantWindow:
         def completed(value):
             set_text(self.random_value,
                      f"{value}\n\nДвоичное представление:\n{value:0{bits}b}\nБитность: {value.bit_length()}")
+            self.record_event("Сгенерировано случайное число")
         self.app.run_task(self, operation, completed)
 
     def generate_prime_candidate(self):
@@ -542,6 +560,7 @@ class ParticipantWindow:
                 self.prime_results.delete(row)
             for name, verdict in results:
                 self.prime_results.insert("", "end", values=(name, verdict))
+            self.record_event(f"Завершена проверка простоты числа {n}")
         self.app.run_task(self, operation, completed)
 
     def set_carmichael(self, value):
@@ -561,6 +580,7 @@ class ParticipantWindow:
             text = ("Проверка не завершена" if verdict is None else
                     "Число Кармайкла" if verdict else "Не является числом Кармайкла")
             self.log("Числа Кармайкла", f"ИТОГ: {text}")
+            self.record_event(f"Проверка по Корсельту: {text.lower()}")
         self.app.run_task(self, operation, completed)
 
     def demo_561(self):
@@ -604,6 +624,7 @@ class ParticipantWindow:
         self.hash_text = message
         set_text(self.hash_value, self.digest)
         self.reset_signature()
+        self.record_event("Вычислен SHA-256 исходного сообщения")
 
     def create_signature(self):
         message = self.current_message()
@@ -620,6 +641,7 @@ class ParticipantWindow:
             self.signature = signature
             set_text(self.signature_value, f"s = {signature.s}\nl = {signature.l}")
             self.reset_encryption()
+            self.record_event("Создана подпись GQ")
         self.app.run_task(self, operation, completed, message_bound=True)
 
     def encrypt_message(self):
@@ -638,6 +660,7 @@ class ParticipantWindow:
             self.encryption_key = public
             set_text(self.cipher_value, "\n".join(map(str, ciphertext)))
             self.log("Сообщения", "Шифрование выполнено открытым ключом GM получателя")
+            self.record_event("Сообщение зашифровано")
         self.app.run_task(self, operation, completed, message_bound=True)
 
     def send_message(self):
@@ -649,6 +672,7 @@ class ParticipantWindow:
             return
         self.app.deliver_packet({"ciphertext": self.ciphertext, "digest": self.digest, "signature": self.signature})
         self.log("Сообщения", "Получателю переданы только шифртекст, SHA-256 и подпись (s, l)")
+        self.record_event("Пакет отправлен")
 
     def receive_packet(self, packet):
         required = {"ciphertext", "digest", "signature"}
@@ -674,6 +698,7 @@ class ParticipantWindow:
         self.reset_decryption("Получен пакет; расшифрование не выполнялось")
         self.log("Сообщения",
                  f"Получены {len(self.packet['ciphertext'])} элементов шифртекста, хеш и подпись")
+        self.record_event("Получен пакет")
 
     def reset_decryption(self, status):
         self.decrypted_text = None
@@ -706,10 +731,12 @@ class ParticipantWindow:
             if isinstance(result, ValueError):
                 self.reset_decryption("Ошибка расшифрования")
                 self.log("Сообщения", f"ОШИБКА РАСШИФРОВАНИЯ: {result}")
+                self.record_event("Ошибка расшифрования")
                 return
             self.reset_decryption("Расшифрование выполнено")
             self.decrypted_text = result
             set_text(self.restored_text, result)
+            self.record_event("Сообщение расшифровано")
         self.app.run_task(self, operation, completed, message_bound=True)
 
     def calculate_received_hash(self):
@@ -721,6 +748,7 @@ class ParticipantWindow:
                                         log_detail=self.detailed_hash.get())
         set_text(self.computed_hash_value, self.computed_hash)
         self.hash_status.set("Хеши не сравнивались")
+        self.record_event("Вычислен SHA-256 восстановленного сообщения")
 
     def compare_hashes(self):
         if not self.packet or not self.computed_hash:
@@ -728,7 +756,9 @@ class ParticipantWindow:
                                    parent=self.window)
             return
         matches = self.packet["digest"] == self.computed_hash
-        self.hash_status.set("Хеши совпадают" if matches else "Хеши не совпадают")
+        status = "Хеши совпадают" if matches else "Хеши не совпадают"
+        self.hash_status.set(status)
+        self.record_event(status)
         self.log("Сообщения", f"Переданный хеш: {self.packet['digest']}\nВычисленный хеш: {self.computed_hash}")
         self.log("Сообщения", "ХЕШИ СОВПАДАЮТ" if matches else "ХЕШИ НЕ СОВПАДАЮТ")
 
@@ -743,7 +773,9 @@ class ParticipantWindow:
         def operation():
             return gq.verify_text(text, signature, public, log=lambda line: self.log("Сообщения", line))
         def completed(valid):
-            self.signature_status.set("Подпись верна" if valid else "Подпись неверна")
+            status = "Подпись верна" if valid else "Подпись неверна"
+            self.signature_status.set(status)
+            self.record_event(status)
             self.last_verified = None
             if valid:
                 self.last_verified = {"message": text, "signature": signature, "public": public}
